@@ -32,6 +32,11 @@ CREATE TABLE IF NOT EXISTS bill_instances (
     paid_date TEXT, actual_amount REAL,
     UNIQUE(bill_rule_id, due_date)
 );
+CREATE TABLE IF NOT EXISTS bill_amount_changes (
+    bill_rule_id INTEGER NOT NULL REFERENCES bill_rules(id),
+    effective_date TEXT NOT NULL, amount REAL NOT NULL,
+    PRIMARY KEY(bill_rule_id, effective_date)
+);
 CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, account_type TEXT NOT NULL,
     current_balance REAL NOT NULL DEFAULT 0
@@ -40,6 +45,11 @@ CREATE TABLE IF NOT EXISTS paychecks (
     id INTEGER PRIMARY KEY, pay_date TEXT NOT NULL, gross REAL NOT NULL, net REAL NOT NULL,
     taxes REAL NOT NULL, retirement_401k REAL NOT NULL, pretax_other REAL NOT NULL,
     posttax_deductions REAL NOT NULL, source_file TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS income_rules (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, amount REAL NOT NULL,
+    start_date TEXT NOT NULL, frequency TEXT NOT NULL,
+    end_date TEXT, active INTEGER NOT NULL DEFAULT 1
 );
 """
 
@@ -73,6 +83,9 @@ def initialize(path: str | Path, workbook_path: str | Path | None = None) -> boo
         transaction_columns = {row[1] for row in connection.execute("PRAGMA table_info(transactions)")}
         if "category" not in transaction_columns:
             connection.execute("ALTER TABLE transactions ADD COLUMN category TEXT NOT NULL DEFAULT 'Uncategorized'")
+        if "income_rule_id" not in transaction_columns:
+            connection.execute("ALTER TABLE transactions ADD COLUMN income_rule_id INTEGER REFERENCES income_rules(id)")
+        connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS income_occurrence ON transactions(income_rule_id,date)")
         count = connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
     if count or not workbook_path or not Path(workbook_path).exists():
         return False
@@ -103,6 +116,43 @@ def dataframe(path: str | Path, query: str, params: tuple = ()) -> pd.DataFrame:
         return pd.read_sql_query(query, connection, params=params, parse_dates=["date", "due_date", "paid_date"])
 
 
+def create_income(path: str | Path, name: str, amount: float, income_date: date, received: bool, frequency: str | None = None, end_date: date | None = None) -> None:
+    if not name.strip() or amount <= 0:
+        raise ValueError("Enter an income name and a positive amount.")
+    if frequency not in (None, "Weekly", "Every two weeks", "Monthly"):
+        raise ValueError("Unsupported income frequency.")
+    if end_date and end_date < income_date:
+        raise ValueError("The final income date must be on or after the first date.")
+    with connect(path) as connection:
+        rule_id = None
+        if frequency:
+            rule_id = connection.execute(
+                "INSERT INTO income_rules(name,amount,start_date,frequency,end_date) VALUES (?,?,?,?,?)",
+                (name.strip(), amount, income_date.isoformat(), frequency, end_date.isoformat() if end_date else None),
+            ).lastrowid
+        connection.execute(
+            "INSERT INTO transactions(date,name,amount,status,paid_date,source,category,income_rule_id) VALUES (?,?,?,?,?,?,?,?)",
+            (income_date.isoformat(), name.strip(), amount, "Paid" if received else "Upcoming", income_date.isoformat() if received else None, "recurring income" if frequency else "manual income", "Income", rule_id),
+        )
+
+
+def generate_income_instances(path: str | Path, through: date) -> None:
+    with connect(path) as connection:
+        for rule in connection.execute("SELECT * FROM income_rules WHERE active=1").fetchall():
+            anchor = pd.Timestamp(rule["start_date"])
+            limit = min(through, date.fromisoformat(rule["end_date"])) if rule["end_date"] else through
+            offset = 0
+            while True:
+                occurrence = (anchor + (pd.DateOffset(months=offset) if rule["frequency"] == "Monthly" else pd.Timedelta(days=offset * (7 if rule["frequency"] == "Weekly" else 14)))).date()
+                if occurrence > limit:
+                    break
+                connection.execute(
+                    "INSERT OR IGNORE INTO transactions(date,name,amount,status,source,category,income_rule_id) VALUES (?,?,?,'Upcoming','recurring income','Income',?)",
+                    (occurrence.isoformat(), rule["name"], rule["amount"], rule["id"]),
+                )
+                offset += 1
+
+
 def create_bill_rule(path: str | Path, name: str, amount: float, due_day: int, autopay: bool, end_date: date | None = None) -> None:
     with connect(path) as connection:
         connection.execute(
@@ -128,11 +178,17 @@ def create_debt_account(
     path: str | Path, name: str, debt_type: str, balance: float, interest_rate: float,
     minimum_payment: float, due_day: int, credit_limit: float | None = None,
 ) -> None:
+    """Create a debt account and, for cards, its minimum-payment bill rule."""
     with connect(path) as connection:
         connection.execute(
             "INSERT INTO debt_accounts(name,balance,credit_limit,interest_rate,minimum_payment,due_day,debt_type) VALUES (?,?,?,?,?,?,?)",
             (name.strip(), balance, credit_limit, interest_rate, minimum_payment, str(due_day), debt_type),
         )
+        if debt_type == "Credit Card":
+            connection.execute(
+                "INSERT INTO bill_rules(name,amount,due_day,autopay) VALUES (?,?,?,0)",
+                (name.strip(), minimum_payment, due_day),
+            )
 
 
 def accounts(path: str | Path) -> pd.DataFrame:
@@ -164,6 +220,31 @@ def record_card_payment(path: str | Path, card_id: int, amount: float) -> None:
             return
         connection.execute("UPDATE debt_accounts SET balance=MAX(0,balance-?) WHERE id=?", (amount, card_id))
         connection.execute("INSERT INTO transactions(date,name,amount,status,paid_date,source,category) VALUES (?,?,?,?,?,?,?)", (date.today().isoformat(), f"{card['name']} payment", -amount, "Paid", date.today().isoformat(), "card payment", "Debt"))
+
+
+def remove_credit_card(path: str | Path, card_id: int, *, archive: bool = True, cutoff: date | None = None) -> None:
+    """Stop future card payments while retaining historical and paid records."""
+    cutoff_date = (cutoff or date.today()).isoformat()
+    with connect(path) as connection:
+        card = connection.execute("SELECT * FROM debt_accounts WHERE id=? AND debt_type='Credit Card'", (card_id,)).fetchone()
+        if not card:
+            return
+        connection.execute(
+            "DELETE FROM bill_instances WHERE bill_rule_id IN (SELECT id FROM bill_rules WHERE lower(name)=lower(?)) AND due_date>? AND status!='Paid'",
+            (card["name"], cutoff_date),
+        )
+        connection.execute(
+            "UPDATE bill_rules SET active=0,end_date=CASE WHEN end_date IS NULL OR end_date>? THEN ? ELSE end_date END WHERE lower(name)=lower(?)",
+            (cutoff_date, cutoff_date, card["name"]),
+        )
+        connection.execute(
+            "DELETE FROM transactions WHERE (lower(name)=lower(?) OR lower(name)=lower(?)) AND date>? AND status!='Paid'",
+            (card["name"], f"{card['name']} payment", cutoff_date),
+        )
+        if archive:
+            connection.execute("UPDATE debt_accounts SET active=0 WHERE id=?", (card_id,))
+        else:
+            connection.execute("DELETE FROM debt_accounts WHERE id=?", (card_id,))
 
 
 def rules(path: str | Path) -> pd.DataFrame:
@@ -204,9 +285,14 @@ def generate_bill_instances(path: str | Path, start: date, months: int = 15) -> 
                 due_date = month.replace(day=min(rule["due_day"], calendar_month_end(month))).date().isoformat()
                 if rule["end_date"] and due_date > rule["end_date"]:
                     continue
+                change = connection.execute(
+                    "SELECT amount FROM bill_amount_changes WHERE bill_rule_id=? AND effective_date<=? ORDER BY effective_date DESC LIMIT 1",
+                    (rule["id"], due_date),
+                ).fetchone()
+                amount = change["amount"] if change else rule["amount"]
                 connection.execute(
                     "INSERT OR IGNORE INTO bill_instances(bill_rule_id,due_date,name,amount,status) VALUES (?,?,?,?,?)",
-                    (rule["id"], due_date, rule["name"], -abs(rule["amount"]), "Upcoming"),
+                    (rule["id"], due_date, rule["name"], -abs(amount), "Upcoming"),
                 )
 
 
@@ -214,12 +300,27 @@ def calendar_month_end(month: pd.Timestamp) -> int:
     return int((month + pd.offsets.MonthEnd(0)).day)
 
 
-def update_bill_status(path: str | Path, instance_id: int, status: str, actual_amount: float | None = None) -> None:
+def update_bill_status(path: str | Path, instance_id: int, status: str, actual_amount: float | None = None, apply_to_remaining: bool = False) -> None:
     paid_date = date.today().isoformat() if status == "Paid" else None
     with connect(path) as connection:
         instance = connection.execute("SELECT * FROM bill_instances WHERE id=?", (instance_id,)).fetchone()
         if not instance:
             return
+        if apply_to_remaining and actual_amount is not None:
+            connection.execute(
+                "INSERT INTO bill_amount_changes(bill_rule_id,effective_date,amount) VALUES (?,?,?) ON CONFLICT(bill_rule_id,effective_date) DO UPDATE SET amount=excluded.amount",
+                (instance["bill_rule_id"], instance["due_date"], abs(actual_amount)),
+            )
+            remaining = connection.execute(
+                "SELECT id,due_date FROM bill_instances WHERE bill_rule_id=? AND due_date>=? AND status IN ('Upcoming','Pending')",
+                (instance["bill_rule_id"], instance["due_date"]),
+            ).fetchall()
+            for occurrence in remaining:
+                change = connection.execute(
+                    "SELECT amount FROM bill_amount_changes WHERE bill_rule_id=? AND effective_date<=? ORDER BY effective_date DESC LIMIT 1",
+                    (instance["bill_rule_id"], occurrence["due_date"]),
+                ).fetchone()
+                connection.execute("UPDATE bill_instances SET amount=?,actual_amount=NULL WHERE id=?", (-abs(change["amount"]), occurrence["id"]))
         amount = abs(actual_amount if actual_amount is not None else (instance["actual_amount"] or instance["amount"]))
         debt_account = connection.execute("SELECT * FROM debt_accounts WHERE lower(name)=lower(?)", (instance["name"],)).fetchone()
         if debt_account and status == "Paid" and instance["applied_principal"] == 0:
@@ -301,8 +402,8 @@ def events(path: str | Path) -> pd.DataFrame:
     return pd.concat([imported, bills], ignore_index=True).sort_values("date")
 
 
-def debt(path: str | Path, debt_type: str | None = None) -> pd.DataFrame:
-    query, params = "SELECT * FROM debt_accounts WHERE active=1", ()
+def debt(path: str | Path, debt_type: str | None = None, include_archived: bool = False) -> pd.DataFrame:
+    query, params = "SELECT * FROM debt_accounts WHERE 1=1" if include_archived else "SELECT * FROM debt_accounts WHERE active=1", ()
     if debt_type:
         query += " AND debt_type=?"
         params = (debt_type,)

@@ -1,0 +1,9 @@
+{"time":"2026-10-10T17:36:35.0732680-04:00","engines":[{"Name":"pid_17644_luid_0x00000000_0x00011CFE_phys_0_eng_0_engtype_3D","UtilizationPercentage":27},{"Name":"pid_2340_luid_0x00000000_0x00011CFE_phys_0_eng_0_engtype_3D","UtilizationPercentage":1}]}
+{"time":"2026-10-10T17:36:41.5290404-04:00","engines":[{"Name":"pid_17644_luid_0x00000000_0x00011CFE_phys_0_eng_0_engtype_3D","UtilizationPercentage":32}]}
+{"time":"2026-10-10T17:36:48.0166617-04:00","engines":[{"Name":"pid_17644_luid_0x00000000_0x00011CFE_phys_0_eng_0_engtype_3D","UtilizationPercentage":31}]}
+{"time":"2026-10-10T17:36:54.4602324-04:00","engines":[{"Name":"pid_17644_luid_0x00000000_0x00011CFE_phys_0_eng_0_engtype_3D","UtilizationPercentage":11}]}
+{"time":"2026-10-10T17:37:00.9527213-04:00","engines":[{"Name":"pid_17644_luid_0x00000000_0x00011CFE_phys_0_eng_0_engtype_3D","UtilizationPercentage":30}]}
+{"time":"2026-10-10T17:37:07.3761541-04:00","engines":[{"Name":"pid_17644_luid_0x00000000_0x00011CFE_phys_0_eng_0_engtype_3D","UtilizationPercentage":12},{"Name":"pid_4_luid_0x00000000_0x00011CFE_phys_0_eng_9_engtype_Copy","UtilizationPercentage":3}]}
+{"time":"2026-10-10T17:37:13.9010883-04:00","engines":[{"Name":"pid_17824_luid_0x00000000_0x00011CFE_phys_0_eng_2_engtype_VideoDecode","UtilizationPercentage":4}]}
+{"time":"2026-10-10T17:37:20.6197088-04:00","engines":[{"Name":"pid_17644_luid_0x00000000_0x00011CFE_phys_0_eng_0_engtype_3D","UtilizationPercentage":2},{"Name":"pid_17824_luid_0x00000000_0x00011CFE_phys_0_eng_2_engtype_VideoDecode","UtilizationPercentage":7},{"Name":"pid_2340_luid_0x00000000_0x00011CFE_phys_0_eng_0_engtype_3D","UtilizationPercentage":1}]}
+{"time":"2026-10-10T17:37:27.3480627-04:00","engines":[{"Name":"pid_17644_luid_0x00000000_0x00011CFE_phys_0_eng_0_engtype_3D","UtilizationPercentage":63},{"Name":"pid_17824_luid_0x00000000_0x00011CFE_phys_0_eng_2_engtype_VideoDecode","UtilizationPercentage":8}]}
