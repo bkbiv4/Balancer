@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import calendar
+import io
 import re
+import zipfile
 from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from pypdf.errors import PyPdfError
 
 from data import current_balance, forecast, upcoming
-from db import accounts, adopt_recurring_candidate, backup_database, create_account, create_bill_rule, create_debt_account, create_income, debt, delete_event, events, generate_bill_instances, generate_income_instances, import_paychecks, initialize, loan_payment_summary, paychecks, record_card_payment, remove_credit_card, recurring_candidates, retire_duplicate_imported_bill_copies, rules, update_bill_rule, update_bill_status, update_card, update_transaction_category, update_transaction_status
+from db import accounts, adopt_recurring_candidate, backup_database, create_account, create_bill_rule, create_debt_account, create_income, create_loan, debt, delete_event, events, generate_bill_instances, generate_income_instances, import_paychecks, initialize, loan_payment_dates, loan_payment_summary, paychecks, record_card_payment, remove_credit_card, recurring_candidates, retire_duplicate_imported_bill_copies, rules, update_bill_rule, update_bill_status, update_card, update_transaction_category, update_transaction_status
 from payslips import parse_payslip_archive
+from db import apply_oracle_paycheck_average, recent_net_pay_average, connect
 
 st.set_page_config(page_title="Balance Command Center", page_icon="◈", layout="wide")
 st.markdown("""<style>
@@ -36,13 +40,14 @@ div[class*="st-key-calendar-day-negative"] { background:#261620; border-radius:1
 div[class*="st-key-calendar-day-"][class*="current-"] { box-shadow:0 0 0 2px #6b96ff; border-radius:10px; }
 .calendar-balance { font-size:.72rem; line-height:1.3; color:#a9bad7; }
 .calendar-balance.negative { color:#ff9a9a; }
+div[class*="st-key-bill-row-"] { padding:6px 0; border-bottom:1px solid #243047; }
 </style>""", unsafe_allow_html=True)
 
 DATABASE = Path("balance_command_center.db")
 DEFAULT_WORKBOOK = Path("/Users/bbeuzard/Downloads/Balance Prediction.xlsx")
 
 def money(value: float) -> str:
-    return f"{'−' if value < 0 else ''}${abs(value):,.0f}"
+    return f"{'−' if value < 0 else ''}${abs(value):,.2f}"
 
 def day_number(value: object, default: int = 1) -> int:
     """Accept Excel labels such as '31st' as well as numeric due days."""
@@ -71,6 +76,20 @@ def load_candidates() -> pd.DataFrame:
 
 def refresh() -> None:
     load_events.clear(); load_debt.clear(); load_accounts.clear(); load_paychecks.clear(); load_candidates.clear(); st.rerun()
+
+def render_bill_rule_editor(selected_rule, key_prefix: str) -> None:
+    a, b = st.columns(2)
+    rule_amount = a.number_input("Monthly amount ($)", min_value=0.01, value=float(selected_rule.amount), format="%.2f", key=f"{key_prefix}-amount")
+    rule_day = b.number_input("Payment due day", 1, 31, int(selected_rule.due_day), key=f"{key_prefix}-day")
+    active = st.checkbox("Active", value=bool(selected_rule.active), key=f"{key_prefix}-active")
+    has_end = st.checkbox("Has a final payment date", value=pd.notna(selected_rule.end_date), key=f"{key_prefix}-has-end")
+    end = st.date_input("Final payment date", value=pd.Timestamp(selected_rule.end_date).date() if pd.notna(selected_rule.end_date) else as_of.date(), key=f"{key_prefix}-end") if has_end else None
+    st.caption("Changes the recurring schedule and regenerates upcoming bills. Paid occurrences are preserved.")
+    if st.button("Save recurring schedule", key=f"{key_prefix}-save"):
+        update_bill_rule(DATABASE, int(selected_rule.id), rule_amount, rule_day, end, active)
+        generate_bill_instances(DATABASE, as_of.date())
+        refresh()
+
 
 @st.dialog("Transaction details")
 def show_event_modal(event_id: int, record_type: str) -> None:
@@ -105,6 +124,15 @@ def show_event_modal(event_id: int, record_type: str) -> None:
                 update_transaction_category(DATABASE, int(item.id), category)
             st.session_state.pop("selected_calendar_event", None)
             refresh()
+    if record_type == "bill":
+        with connect(DATABASE) as connection:
+            linked_rule = connection.execute("SELECT bill_rule_id FROM bill_instances WHERE id=?", (event_id,)).fetchone()
+        if linked_rule:
+            rule_frame = rules(DATABASE)
+            selected_rule = rule_frame[rule_frame.id == linked_rule[0]]
+            if not selected_rule.empty:
+                with st.expander("Edit recurring schedule"):
+                    render_bill_rule_editor(selected_rule.iloc[0], f"detail-rule-{linked_rule[0]}")
     if st.button("Close"):
         st.session_state.pop("selected_calendar_event", None)
         st.rerun()
@@ -258,9 +286,17 @@ with calendar_tab:
 with bills_tab:
     st.subheader("Bills")
     st.caption("Add a recurring bill once. Each month's bill can then be marked upcoming, pending, paid, or skipped.")
+    debt_accounts = debt(DATABASE, include_archived=True)
+    payment_groups = {
+        row.name.strip().casefold(): "Loans" if row.debt_type == "Loan" else "Credit card payments"
+        for row in debt_accounts.itertuples()
+    }
+    def payment_group_for(name):
+        return payment_groups.get(name.strip().casefold(), "Bills")
+
     candidates = load_candidates()
     if not candidates.empty:
-        with st.expander(f"Suggested recurring bills ({len(candidates)})", expanded=True):
+        with st.expander(f"Suggested recurring bills ({len(candidates)})"):
             st.caption("These are inferred from regularly repeating imported transactions. Adding one replaces its future imported copies, so the forecast does not double-count it.")
             for _, candidate in candidates.head(12).iterrows():
                 left, middle, right = st.columns([4, 3, 2])
@@ -270,7 +306,7 @@ with bills_tab:
                     adopt_recurring_candidate(DATABASE, candidate["name"], float(candidate["monthly_amount"]), int(candidate["due_day"]), candidate["last_seen"].date())
                     generate_bill_instances(DATABASE, as_of.date())
                     refresh()
-    with st.container(border=True):
+    with st.expander("＋ Add bill"):
         left,middle,right = st.columns(3); name = left.text_input("Bill name", placeholder="Rent"); amount = middle.number_input("Monthly amount", min_value=0.01, value=100.00, step=5.00); due_day = right.number_input("Due day", 1, 31, 1); autopay = st.checkbox("Autopay")
         has_end_date = st.checkbox("This bill ends after a final payment")
         end_date = st.date_input("Final payment date") if has_end_date else None
@@ -279,40 +315,79 @@ with bills_tab:
             if name.strip():
                 create_bill_rule(DATABASE, name, amount, due_day, autopay, end_date); generate_bill_instances(DATABASE, as_of.date()); refresh()
             else: st.error("Enter a bill name.")
-    bill_events = future[future.record_type == "bill"].copy()
-    if bill_events.empty: st.info("No recurring bills yet. Add one above to begin.")
-    for _, bill in bill_events.iterrows():
-        label = f"{bill.date:%b} {bill.date.day} · {bill['name']} · {money(abs(bill.amount))} · {bill.status}"
-        with st.expander(label):
-            st.caption("Update this bill, or apply its amount to the remaining unpaid bills in its series.")
-            with st.form(f"bill_detail-{bill.id}"):
-                left, right = st.columns(2)
-                options = ["Upcoming", "Pending", "Paid", "Skipped"]
-                status = left.selectbox("Payment status", options, index=options.index(bill.status))
-                actual = right.number_input("Actual amount", min_value=0.0, value=float(abs(bill.amount)), step=1.0)
-                apply_to_remaining = st.checkbox("Apply amount to this and remaining bills in the series")
-                if st.form_submit_button("Save bill update"):
-                    update_bill_status(DATABASE, int(bill.id), status, -actual, apply_to_remaining)
-                    refresh()
+    bill_events = frame[frame.record_type == "bill"].copy()
+    month_options = sorted(set(bill_events.date.dt.to_period("M").astype(str)) | {str(as_of.to_period("M"))})
+    controls = st.columns([2, 1, 1])
+    selected_month = controls[0].selectbox("Month", month_options, index=month_options.index(str(as_of.to_period("M"))), format_func=lambda month: pd.Timestamp(month).strftime("%B %Y"), key="bills-month")
+    show_paid = controls[1].checkbox("Show paid", key="bills-show-paid")
+    show_skipped = controls[2].checkbox("Show skipped", key="bills-show-skipped")
+    month_bills = bill_events[bill_events.date.dt.to_period("M").astype(str) == selected_month].copy()
+    unpaid = month_bills[month_bills.status.isin(["Upcoming", "Pending"])].sort_values("date")
+    paid = month_bills[month_bills.status == "Paid"]
+    totals = st.columns(3)
+    totals[0].metric("Remaining due", money(unpaid.amount.abs().sum()))
+    totals[1].metric("Paid this month", money(paid.amount.abs().sum()))
+    next_payment = unpaid[unpaid.date >= as_of]
+    totals[2].metric("Next payment", money(abs(next_payment.iloc[0].amount)) if not next_payment.empty else "—")
+    if not next_payment.empty:
+        totals[2].caption(f"{next_payment.iloc[0]['name']} · {next_payment.iloc[0].date:%b %d}")
+    st.caption("Totals include all payment sections for the selected month. Overdue means unpaid and due before As of.")
+    visible = month_bills[month_bills.status.isin(["Upcoming", "Pending"] + (["Paid"] if show_paid else []) + (["Skipped"] if show_skipped else []))].copy()
+    visible["paid_order"] = visible.status.map({"Upcoming": 0, "Pending": 0, "Paid": 1, "Skipped": 2})
+    visible = visible.sort_values(["paid_order", "date", "name"])
+    for payment_group in ["Bills", "Loans", "Credit card payments"]:
+        st.subheader(payment_group)
+        group_payments = visible[visible.name.map(payment_group_for) == payment_group]
+        if group_payments.empty:
+            st.info("No payments match this view. Try another month or use Show paid or Show skipped to see completed items.")
+        else:
+            header = st.columns([1, 3, 1.3, 1.3, 2.4])
+            for column, title in zip(header, ["Due", "Payee", "Amount", "Status", "Actions"]):
+                column.caption(title)
+            for bill in group_payments.itertuples():
+                with st.container(key=f"bill-row-{bill.id}"):
+                    due_col, name_col, amount_col, status_col, actions = st.columns([1, 3, 1.3, 1.3, 2.4], vertical_alignment="center")
+                    due_col.write(f"{bill.date:%b %d}")
+                    name_col.write(bill.name)
+                    amount_col.markdown(f'<div style="text-align:right;font-variant-numeric:tabular-nums">{money(abs(bill.amount))}</div>', unsafe_allow_html=True)
+                    status = "Overdue" if bill.status in ("Upcoming", "Pending") and bill.date < as_of else bill.status
+                    color = {"Paid": "green", "Upcoming": "blue", "Pending": "orange", "Overdue": "red", "Skipped": "gray"}[status]
+                    status_col.markdown(f":{color}-background[{status}]")
+                    with actions:
+                        pay_action, detail_action = st.columns(2)
+                        if bill.status in ("Upcoming", "Pending"):
+                            if pay_action.button("Mark paid", key=f"bill-pay-{bill.id}", width="stretch"):
+                                update_bill_status(DATABASE, int(bill.id), "Paid", float(bill.amount))
+                                refresh()
+                        if detail_action.button("Details", key=f"bill-details-{bill.id}", width="stretch"):
+                            show_event_modal(int(bill.id), "bill")
 
-    st.subheader("Edit recurring rules")
-    rule_frame = rules(DATABASE)
-    if rule_frame.empty:
-        st.info("No recurring rules yet. Add a bill above to begin.")
-    else:
-        selected_rule_name = st.selectbox("Recurring rule", rule_frame.name.tolist())
-        selected_rule = rule_frame[rule_frame.name == selected_rule_name].iloc[0]
-        with st.container(border=True):
-            a,b = st.columns(2); rule_amount = a.number_input("Rule monthly amount", min_value=0.01, value=float(selected_rule.amount)); rule_day = b.number_input("Rule due day", 1, 31, int(selected_rule.due_day))
-            active = st.checkbox("Active", value=bool(selected_rule.active))
-            has_rule_end = st.checkbox("Rule has an end date", value=pd.notna(selected_rule.end_date))
-            rule_end = st.date_input("Rule final payment date", value=pd.Timestamp(selected_rule.end_date).date() if pd.notna(selected_rule.end_date) else as_of.date()) if has_rule_end else None
-            if st.button("Save recurring rule"):
-                update_bill_rule(DATABASE, int(selected_rule.id), rule_amount, rule_day, rule_end, active); generate_bill_instances(DATABASE, as_of.date()); refresh()
+    with st.expander("Manage recurring schedules"):
+        rule_frame = rules(DATABASE)
+        if rule_frame.empty:
+            st.info("No recurring schedules yet.")
+        else:
+            selected_rule_id = st.selectbox("Recurring schedule", rule_frame.id.tolist(), format_func=lambda rule_id: rule_frame.loc[rule_frame.id == rule_id, "name"].iloc[0])
+            selected_rule = rule_frame[rule_frame.id == selected_rule_id].iloc[0]
+            render_bill_rule_editor(selected_rule, f"manage-rule-{selected_rule_id}")
 
 with income_tab:
     st.subheader("Income")
     st.caption("Add take-home pay or other income. Received income affects your paid balance; upcoming income appears in your forecast.")
+    with st.container(border=True):
+        st.markdown("**Oracle income estimate**")
+        oracle_average = recent_net_pay_average(DATABASE, as_of.date())
+        if oracle_average is None:
+            st.caption("Import at least six paychecks dated on or before As of in the Paychecks tab to calculate an average.")
+        else:
+            st.metric("Average net pay · last 6 paychecks", money(oracle_average))
+        st.caption("Applies to upcoming Oracle Income on or after As of and its active recurring rule. Received payments stay unchanged. Apply again after importing new paychecks to refresh the estimate.")
+        if message := st.session_state.pop("oracle_average_message", None):
+            st.success(message)
+        if st.button("Use 6-paycheck average for Oracle Income", disabled=oracle_average is None or oracle_average <= 0):
+            amount, updated = apply_oracle_paycheck_average(DATABASE, as_of.date())
+            st.session_state["oracle_average_message"] = f"Oracle Income set to {money(amount)}. Updated {updated} upcoming payment(s) and the active recurring amount."
+            refresh()
     with st.container(border=True):
         income_name = st.text_input("Income name", placeholder="Paycheck", key="income_name")
         income_amount = st.number_input("Income amount", min_value=0.01, value=1000.0, step=50.0, key="income_amount")
@@ -343,6 +418,23 @@ with income_tab:
 
 with paychecks_tab:
     st.subheader("Paychecks")
+    st.caption("Import a ZIP containing Oracle payslip PDFs to view paycheck history and totals. This does not add income to your forecast; use the Income tab for that.")
+    paycheck_archive = st.file_uploader("Payslip ZIP archive", type=["zip"], key="paycheck_archive")
+    if message := st.session_state.pop("paycheck_import_message", None):
+        st.success(message)
+    if st.button("Import paychecks", disabled=paycheck_archive is None):
+        try:
+            paycheck_rows = parse_payslip_archive(io.BytesIO(paycheck_archive.getvalue()))
+        except (zipfile.BadZipFile, PyPdfError, ValueError, IndexError, RuntimeError, NotImplementedError):
+            st.error("Could not read this archive. Upload a valid ZIP containing readable, unencrypted Oracle payslip PDFs.")
+        else:
+            if not paycheck_rows:
+                st.warning("No supported payslips found. Use Oracle payslip PDFs with a payment date, Current summary, and ORCL 401K entry.")
+            else:
+                imported_count = import_paychecks(DATABASE, paycheck_rows)
+                skipped_count = len(paycheck_rows) - imported_count
+                st.session_state["paycheck_import_message"] = f"Imported {imported_count} paycheck(s). Skipped {skipped_count} already-imported file(s)."
+                refresh()
     paycheck_frame = load_paychecks()
     if paycheck_frame.empty:
         st.info("No payslips imported yet.")
@@ -453,18 +545,36 @@ with loans_tab:
     st.metric("Estimated remaining scheduled payments", money(loans.balance.sum()))
     st.caption("These estimates come from future scheduled transactions. Replace them with actual payoff balances when you have statements.")
     if loans.empty: st.info("No loans added yet.")
-    else: st.dataframe(loans[["name","balance","payments_remaining","interest_rate","minimum_payment","due_day","monthly_interest"]], hide_index=True, width="stretch")
+    else:
+        loan_display = loans[["name","balance","payments_remaining","interest_rate","minimum_payment","due_day","monthly_interest"]]
+        st.dataframe(loan_display.style.format({
+            "balance": "${:,.2f}",
+            "interest_rate": "{:.3%}",
+            "minimum_payment": "${:,.2f}",
+            "monthly_interest": "${:,.2f}",
+        }, na_rep="—"), hide_index=True, width="stretch")
+    # New widget identities also reset the browser's displayed values after saving.
+    loan_form_version = st.session_state.get("loan_form_version", 0)
+    loan_key_prefix = f"loan_form_{loan_form_version}"
     with st.container(border=True):
-        name = st.text_input("Loan name")
-        a,b,c = st.columns(3); balance = a.number_input("Remaining balance", min_value=0.0); rate = b.number_input("Interest rate %", min_value=0.0, max_value=100.0); payment = c.number_input("Recurring monthly payment", min_value=0.01)
-        due = st.number_input("Payment due day", 1, 31, 1)
-        loan_has_end_date = st.checkbox("This loan has a final payment date")
-        loan_end_date = st.date_input("Final loan payment date") if loan_has_end_date else None
-        if st.button("Add loan"):
+        name = st.text_input("Loan name", key=f"{loan_key_prefix}_name")
+        a,b,c = st.columns(3); balance = a.number_input("Remaining balance", min_value=0.0, key=f"{loan_key_prefix}_balance"); rate = b.number_input("Interest rate %", min_value=0.0, max_value=100.0, key=f"{loan_key_prefix}_rate"); payment = c.number_input("Recurring monthly payment", min_value=0.01, key=f"{loan_key_prefix}_payment")
+        due = st.number_input("Payment due day", 1, 31, 1, key=f"{loan_key_prefix}_due")
+        loan_end_mode = st.radio("Loan payment schedule", ["Final payment date", "Number of occurrences"], horizontal=True, key=f"{loan_key_prefix}_end_mode")
+        loan_end_date = None
+        loan_occurrences = None
+        if loan_end_mode == "Final payment date":
+            next_payment = loan_payment_dates(as_of.date(), due, occurrences=1)[0]
+            loan_end_date = st.date_input("Final loan payment date", value=next_payment, min_value=next_payment, key=f"{loan_key_prefix}_end_date")
+        else:
+            loan_occurrences = st.number_input("Number of remaining payments", min_value=1, value=12, step=1, key=f"{loan_key_prefix}_occurrences")
+        schedule = loan_payment_dates(as_of.date(), due, end_date=loan_end_date, occurrences=loan_occurrences)
+        st.caption(f"{len(schedule)} monthly payment(s), starting {schedule[0]:%b %d, %Y} and ending {schedule[-1]:%b %d, %Y}. Counts start with the next due date on or after As of.")
+        if st.button("Add loan", key=f"{loan_key_prefix}_submit"):
             if name.strip():
-                create_debt_account(DATABASE, name, "Loan", balance, rate / 100, payment, due)
-                create_bill_rule(DATABASE, name, payment, due, False, loan_end_date)
-                generate_bill_instances(DATABASE, as_of.date())
+                create_loan(DATABASE, name, balance, rate / 100, payment, due, as_of.date(),
+                            end_date=loan_end_date, occurrences=loan_occurrences)
+                st.session_state["loan_form_version"] = loan_form_version + 1
                 refresh()
             else: st.error("Enter a loan name.")
 

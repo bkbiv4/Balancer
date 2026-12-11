@@ -16,3 +16,7 @@ A local Streamlit dashboard for the existing `Balance Prediction.xlsx` workbook.
 - `Paycheck Breakdowns`: paycheck information for future expansion
 
 The app saves bill rules, individual bill instances, and payment statuses in the local database. It does not save edits back to the workbook.
+
+## Import paychecks
+
+Open **Paychecks**, upload a ZIP containing Oracle payslip PDFs, and click **Import paychecks**. The importer recognizes payment dates, the Current summary, and ORCL 401K entries. Previously imported PDF filenames are skipped. Unsupported layouts are not imported. Paycheck history is separate from forecast income; add that in the **Income** tab.

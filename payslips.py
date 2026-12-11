@@ -4,12 +4,13 @@ import io
 import re
 import zipfile
 from pathlib import Path
+from typing import BinaryIO
 
 def _amount(value: str) -> float:
     return float(value.replace(",", ""))
 
 
-def parse_payslip_archive(path: str | Path) -> list[tuple]:
+def parse_payslip_archive(path: str | Path | BinaryIO) -> list[tuple]:
     from pypdf import PdfReader
 
     rows = []

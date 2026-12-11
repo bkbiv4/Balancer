@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import shutil
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import date
 from pathlib import Path
 
@@ -23,7 +24,7 @@ CREATE TABLE IF NOT EXISTS debt_accounts (
 CREATE TABLE IF NOT EXISTS bill_rules (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, amount REAL NOT NULL, due_day INTEGER NOT NULL,
     frequency TEXT NOT NULL DEFAULT 'Monthly', autopay INTEGER NOT NULL DEFAULT 0,
-    active INTEGER NOT NULL DEFAULT 1, end_date TEXT
+    active INTEGER NOT NULL DEFAULT 1, end_date TEXT, start_date TEXT
 );
 CREATE TABLE IF NOT EXISTS bill_instances (
     id INTEGER PRIMARY KEY, bill_rule_id INTEGER NOT NULL REFERENCES bill_rules(id),
@@ -77,6 +78,8 @@ def initialize(path: str | Path, workbook_path: str | Path | None = None) -> boo
         bill_columns = {row[1] for row in connection.execute("PRAGMA table_info(bill_rules)")}
         if "end_date" not in bill_columns:
             connection.execute("ALTER TABLE bill_rules ADD COLUMN end_date TEXT")
+        if "start_date" not in bill_columns:
+            connection.execute("ALTER TABLE bill_rules ADD COLUMN start_date TEXT")
         instance_columns = {row[1] for row in connection.execute("PRAGMA table_info(bill_instances)")}
         if "applied_principal" not in instance_columns:
             connection.execute("ALTER TABLE bill_instances ADD COLUMN applied_principal REAL NOT NULL DEFAULT 0")
@@ -136,6 +139,35 @@ def create_income(path: str | Path, name: str, amount: float, income_date: date,
         )
 
 
+def recent_net_pay_average(path: str | Path, as_of: date) -> float | None:
+    with connect(path) as connection:
+        rows = connection.execute(
+            "SELECT net FROM paychecks WHERE pay_date<=? ORDER BY pay_date DESC,id DESC LIMIT 6",
+            (as_of.isoformat(),),
+        ).fetchall()
+    if len(rows) < 6:
+        return None
+    average = sum(Decimal(str(row["net"])) for row in rows) / 6
+    return float(average.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def apply_oracle_paycheck_average(path: str | Path, as_of: date) -> tuple[float, int]:
+    amount = recent_net_pay_average(path, as_of)
+    if amount is None or amount <= 0:
+        raise ValueError("Import at least six paychecks dated on or before As of with a positive average net pay.")
+    with connect(path) as connection:
+        connection.execute(
+            "UPDATE income_rules SET amount=? WHERE lower(trim(name))='oracle income' AND active=1",
+            (amount,),
+        )
+        updated = connection.execute(
+            "UPDATE transactions SET amount=? WHERE lower(trim(name))='oracle income' "
+            "AND category='Income' AND amount>0 AND status='Upcoming' AND date>=?",
+            (amount, as_of.isoformat()),
+        ).rowcount
+    return amount, updated
+
+
 def generate_income_instances(path: str | Path, through: date) -> None:
     with connect(path) as connection:
         for rule in connection.execute("SELECT * FROM income_rules WHERE active=1").fetchall():
@@ -158,6 +190,51 @@ def create_bill_rule(path: str | Path, name: str, amount: float, due_day: int, a
         connection.execute(
             "INSERT INTO bill_rules(name,amount,due_day,autopay,end_date) VALUES (?,?,?,?,?)",
             (name.strip(), amount, due_day, int(autopay), end_date.isoformat() if end_date else None),
+        )
+
+
+def loan_payment_dates(start: date, due_day: int, *, end_date: date | None = None, occurrences: int | None = None) -> list[date]:
+    """Resolve a finite monthly schedule, including a payment due on start."""
+    if not 1 <= due_day <= 31:
+        raise ValueError("Payment due day must be between 1 and 31.")
+    if (end_date is None) == (occurrences is None):
+        raise ValueError("Choose a final payment date or a number of occurrences.")
+    if occurrences is not None and (isinstance(occurrences, bool) or not isinstance(occurrences, int) or occurrences < 1):
+        raise ValueError("Number of occurrences must be a positive whole number.")
+    month = pd.Timestamp(start).replace(day=1)
+    dates = []
+    while True:
+        due = month.replace(day=min(due_day, calendar_month_end(month))).date()
+        if end_date is not None and due > end_date:
+            break
+        if due >= start:
+            dates.append(due)
+            if occurrences is not None and len(dates) == occurrences:
+                break
+        month += pd.DateOffset(months=1)
+    if not dates:
+        raise ValueError("Final payment date must be on or after the next payment due date.")
+    return dates
+
+
+def create_loan(path: str | Path, name: str, balance: float, interest_rate: float, payment: float,
+                due_day: int, start: date, *, end_date: date | None = None, occurrences: int | None = None) -> None:
+    """Save the loan and its complete finite schedule together."""
+    dates = loan_payment_dates(start, due_day, end_date=end_date, occurrences=occurrences)
+    if not name.strip():
+        raise ValueError("Enter a loan name.")
+    with connect(path) as connection:
+        connection.execute(
+            "INSERT INTO debt_accounts(name,balance,interest_rate,minimum_payment,due_day,debt_type) VALUES (?,?,?,?,?,'Loan')",
+            (name.strip(), balance, interest_rate, payment, str(due_day)),
+        )
+        rule = connection.execute(
+            "INSERT INTO bill_rules(name,amount,due_day,start_date,end_date) VALUES (?,?,?,?,?)",
+            (name.strip(), payment, due_day, dates[0].isoformat(), dates[-1].isoformat()),
+        )
+        connection.executemany(
+            "INSERT INTO bill_instances(bill_rule_id,due_date,name,amount) VALUES (?,?,?,?)",
+            [(rule.lastrowid, day.isoformat(), name.strip(), -abs(payment)) for day in dates],
         )
 
 
@@ -283,6 +360,8 @@ def generate_bill_instances(path: str | Path, start: date, months: int = 15) -> 
             month = start_month + pd.DateOffset(months=offset)
             for rule in rules:
                 due_date = month.replace(day=min(rule["due_day"], calendar_month_end(month))).date().isoformat()
+                if rule["start_date"] and due_date < rule["start_date"]:
+                    continue
                 if rule["end_date"] and due_date > rule["end_date"]:
                     continue
                 change = connection.execute(
