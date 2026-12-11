@@ -12,9 +12,9 @@ import streamlit as st
 from pypdf.errors import PyPdfError
 
 from data import current_balance, forecast, upcoming
-from db import accounts, adopt_recurring_candidate, backup_database, create_account, create_bill_rule, create_debt_account, create_income, create_loan, debt, delete_event, events, generate_bill_instances, generate_income_instances, import_paychecks, initialize, loan_payment_dates, loan_payment_summary, paychecks, record_card_payment, remove_credit_card, recurring_candidates, retire_duplicate_imported_bill_copies, rules, update_bill_rule, update_bill_status, update_card, update_transaction_category, update_transaction_status
+from db import accounts, adopt_recurring_candidate, backup_database, create_account, create_bill_rule, create_debt_account, create_income, create_loan, debt, delete_event, events, generate_bill_instances, generate_income_instances, import_paychecks, initialize, loan_payment_dates, loan_payment_summary, paychecks, record_card_payment, remove_credit_card, recurring_candidates, retire_duplicate_imported_bill_copies, rules, update_bill_rule, update_bill_status, update_card
 from payslips import parse_payslip_archive
-from db import apply_oracle_paycheck_average, recent_net_pay_average, connect
+from db import apply_oracle_paycheck_average, recent_net_pay_average, connect, create_transaction, update_transaction_details
 
 st.set_page_config(page_title="Balance Command Center", page_icon="◈", layout="wide")
 st.markdown("""<style>
@@ -45,6 +45,18 @@ div[class*="st-key-bill-row-"] { padding:6px 0; border-bottom:1px solid #243047;
 
 DATABASE = Path("balance_command_center.db")
 DEFAULT_WORKBOOK = Path("/Users/bbeuzard/Downloads/Balance Prediction.xlsx")
+TRANSACTION_CATEGORIES = ["Uncategorized", "Income", "Housing", "Utilities", "Debt", "Insurance", "Food", "Shopping", "Subscriptions", "Entertainment", "Savings"]
+
+
+def account_selector(container, account_id: int | None = None, *, allow_unassigned: bool = False, key: str | None = None) -> int | None:
+    labels = {int(row.id): row.name for row in load_accounts().itertuples()}
+    if allow_unassigned:
+        labels = {None: "Unassigned", **labels}
+    options = list(labels)
+    return container.selectbox(
+        "Account", options, index=options.index(account_id) if account_id in labels else None,
+        format_func=labels.__getitem__, placeholder="Select an account", key=key,
+    )
 
 def money(value: float) -> str:
     return f"{'−' if value < 0 else ''}${abs(value):,.2f}"
@@ -66,6 +78,12 @@ def load_debt() -> pd.DataFrame:
 def load_accounts() -> pd.DataFrame:
     return accounts(DATABASE)
 
+
+def default_payment_account() -> int | None:
+    account_frame = load_accounts()
+    sofi = account_frame.loc[account_frame.name.str.strip().str.casefold() == "sofi", "id"]
+    return int(sofi.iloc[0]) if not sofi.empty else None
+
 @st.cache_data(show_spinner=False)
 def load_paychecks() -> pd.DataFrame:
     return paychecks(DATABASE)
@@ -84,9 +102,11 @@ def render_bill_rule_editor(selected_rule, key_prefix: str) -> None:
     active = st.checkbox("Active", value=bool(selected_rule.active), key=f"{key_prefix}-active")
     has_end = st.checkbox("Has a final payment date", value=pd.notna(selected_rule.end_date), key=f"{key_prefix}-has-end")
     end = st.date_input("Final payment date", value=pd.Timestamp(selected_rule.end_date).date() if pd.notna(selected_rule.end_date) else as_of.date(), key=f"{key_prefix}-end") if has_end else None
+    assigned_account = int(selected_rule.account_id) if pd.notna(selected_rule.account_id) else None
+    account_id = account_selector(st, assigned_account, allow_unassigned=True, key=f"{key_prefix}-account")
     st.caption("Changes the recurring schedule and regenerates upcoming bills. Paid occurrences are preserved.")
     if st.button("Save recurring schedule", key=f"{key_prefix}-save"):
-        update_bill_rule(DATABASE, int(selected_rule.id), rule_amount, rule_day, end, active)
+        update_bill_rule(DATABASE, int(selected_rule.id), rule_amount, rule_day, end, active, account_id=account_id)
         generate_bill_instances(DATABASE, as_of.date())
         refresh()
 
@@ -108,20 +128,21 @@ def show_event_modal(event_id: int, record_type: str) -> None:
     options = ["Upcoming", "Pending", "Paid", "Skipped"]
     with st.form("calendar_event_detail"):
         status = st.selectbox("Status", options, index=options.index(item.status))
+        assigned_account = int(item.account_id) if pd.notna(item.account_id) else None
+        account_id = account_selector(st, assigned_account, allow_unassigned=True)
         if item.record_type == "bill":
             actual = st.number_input("Bill amount", min_value=0.0, value=float(abs(item.amount)), step=1.0)
             apply_to_remaining = st.checkbox("Apply amount to this and remaining bills in the series")
             st.caption("Updates unpaid bills from this date onward and future generated bills. Earlier bills and other paid or skipped bills keep their amounts. Status changes apply only to this bill.")
         else:
-            categories = ["Uncategorized", "Income", "Housing", "Utilities", "Debt", "Insurance", "Food", "Shopping", "Subscriptions", "Entertainment", "Savings"]
+            categories = TRANSACTION_CATEGORIES
             category = st.selectbox("Category", categories, index=categories.index(item.category) if item.category in categories else 0)
         save = st.form_submit_button("Save changes", type="primary")
         if save:
             if item.record_type == "bill":
-                update_bill_status(DATABASE, int(item.id), status, -actual, apply_to_remaining)
+                update_bill_status(DATABASE, int(item.id), status, -actual, apply_to_remaining, account_id=account_id)
             else:
-                update_transaction_status(DATABASE, int(item.id), status)
-                update_transaction_category(DATABASE, int(item.id), category)
+                update_transaction_details(DATABASE, int(item.id), status, category, account_id)
             st.session_state.pop("selected_calendar_event", None)
             refresh()
     if record_type == "bill":
@@ -303,17 +324,20 @@ with bills_tab:
                 left.write(f"**{candidate['name']}**")
                 middle.write(f"{money(candidate['monthly_amount'])} around day {candidate['due_day']} · seen {candidate['months_seen']} months")
                 if right.button("Use as bill", key=f"candidate-{candidate['name']}"):
-                    adopt_recurring_candidate(DATABASE, candidate["name"], float(candidate["monthly_amount"]), int(candidate["due_day"]), candidate["last_seen"].date())
+                    adopt_recurring_candidate(DATABASE, candidate["name"], float(candidate["monthly_amount"]), int(candidate["due_day"]), candidate["last_seen"].date(), account_id=default_payment_account())
                     generate_bill_instances(DATABASE, as_of.date())
                     refresh()
     with st.expander("＋ Add bill"):
         left,middle,right = st.columns(3); name = left.text_input("Bill name", placeholder="Rent"); amount = middle.number_input("Monthly amount", min_value=0.01, value=100.00, step=5.00); due_day = right.number_input("Due day", 1, 31, 1); autopay = st.checkbox("Autopay")
+        bill_account_id = account_selector(st, default_payment_account(), allow_unassigned=True, key="new-bill-account")
         has_end_date = st.checkbox("This bill ends after a final payment")
         end_date = st.date_input("Final payment date") if has_end_date else None
         submitted = st.button("Add recurring bill")
         if submitted:
             if name.strip():
-                create_bill_rule(DATABASE, name, amount, due_day, autopay, end_date); generate_bill_instances(DATABASE, as_of.date()); refresh()
+                create_bill_rule(DATABASE, name, amount, due_day, autopay, end_date, account_id=bill_account_id)
+                generate_bill_instances(DATABASE, as_of.date())
+                refresh()
             else: st.error("Enter a bill name.")
     bill_events = frame[frame.record_type == "bill"].copy()
     month_options = sorted(set(bill_events.date.dt.to_period("M").astype(str)) | {str(as_of.to_period("M"))})
@@ -349,6 +373,8 @@ with bills_tab:
                     due_col, name_col, amount_col, status_col, actions = st.columns([1, 3, 1.3, 1.3, 2.4], vertical_alignment="center")
                     due_col.write(f"{bill.date:%b %d}")
                     name_col.write(bill.name)
+                    if pd.notna(bill.account):
+                        name_col.caption(bill.account)
                     amount_col.markdown(f'<div style="text-align:right;font-variant-numeric:tabular-nums">{money(abs(bill.amount))}</div>', unsafe_allow_html=True)
                     status = "Overdue" if bill.status in ("Upcoming", "Pending") and bill.date < as_of else bill.status
                     color = {"Paid": "green", "Upcoming": "blue", "Pending": "orange", "Overdue": "red", "Skipped": "gray"}[status]
@@ -468,9 +494,18 @@ with accounts_tab:
     if account_frame.empty:
         st.info("Add checking, savings, or cash accounts to track their actual balances separately from the forecast.")
     else:
-        st.dataframe(account_frame, hide_index=True, width="stretch")
+        st.dataframe(
+            account_frame[["name", "account_type", "starting_balance", "current_balance"]],
+            hide_index=True, width="stretch",
+            column_config={
+                "name": "Account",
+                "account_type": "Type",
+                "starting_balance": st.column_config.NumberColumn("Starting balance", format="$%.2f"),
+                "current_balance": st.column_config.NumberColumn("Current balance", format="$%.2f"),
+            },
+        )
     with st.form("add_account", clear_on_submit=True):
-        a,b,c = st.columns(3); name = a.text_input("Account name"); kind = b.selectbox("Type", ["Checking", "Savings", "Cash", "Investment"]); account_balance = c.number_input("Current balance", value=0.0)
+        a,b,c = st.columns(3); name = a.text_input("Account name"); kind = b.selectbox("Type", ["Checking", "Savings", "Cash", "Investment"]); account_balance = c.number_input("Starting balance", value=0.0, help="Enter the balance before the paid transactions and bills you plan to link to this account.")
         if st.form_submit_button("Add account"):
             if name.strip(): create_account(DATABASE, name, kind, account_balance); refresh()
             else: st.error("Enter an account name.")
@@ -511,10 +546,12 @@ with cards_tab:
             active = st.checkbox("Card is active", value=bool(card.active))
             if st.form_submit_button("Save card details"):
                 update_card(DATABASE, int(card.id), balance, limit, rate / 100, minimum, due, priority, statement_balance or None, statement_date, promo_date, notes, active); refresh()
-        pay_a, pay_b = st.columns([2,5])
-        payment_amount = pay_a.number_input("Payment amount", min_value=0.01, value=1.0 if pd.isna(card.minimum_payment) or card.minimum_payment <= 0 else float(card.minimum_payment), key="record_payment")
-        if pay_b.button("Record card payment"):
-            record_card_payment(DATABASE, int(card.id), payment_amount); refresh()
+        amount_col, account_col = st.columns(2)
+        payment_amount = amount_col.number_input("Payment amount", min_value=0.01, value=1.0 if pd.isna(card.minimum_payment) or card.minimum_payment <= 0 else float(card.minimum_payment), key="record_payment")
+        payment_account_id = account_selector(account_col, default_payment_account(), allow_unassigned=True, key=f"card-payment-account-{card.id}")
+        if st.button("Record card payment"):
+            record_card_payment(DATABASE, int(card.id), payment_amount, account_id=payment_account_id)
+            refresh()
     all_cards = debt(DATABASE, "Credit Card", include_archived=True)
     if not all_cards.empty:
         with st.expander("Archive or delete a credit card"):
@@ -534,7 +571,7 @@ with cards_tab:
         due = st.number_input("Due day", 1, 31, 1)
         if st.form_submit_button("Add credit card"):
             if name.strip():
-                create_debt_account(DATABASE, name, "Credit Card", balance, rate / 100, minimum, due, limit)
+                create_debt_account(DATABASE, name, "Credit Card", balance, rate / 100, minimum, due, limit, account_id=default_payment_account())
                 generate_bill_instances(DATABASE, as_of.date())
                 refresh()
             else: st.error("Enter a card name.")
@@ -573,15 +610,51 @@ with loans_tab:
         if st.button("Add loan", key=f"{loan_key_prefix}_submit"):
             if name.strip():
                 create_loan(DATABASE, name, balance, rate / 100, payment, due, as_of.date(),
-                            end_date=loan_end_date, occurrences=loan_occurrences)
+                            end_date=loan_end_date, occurrences=loan_occurrences, account_id=default_payment_account())
                 st.session_state["loan_form_version"] = loan_form_version + 1
                 refresh()
             else: st.error("Enter a loan name.")
 
 with transactions_tab:
     st.subheader("Transaction ledger")
+    with st.expander("Add transaction"):
+        if load_accounts().empty:
+            st.info("Add an account in the Accounts tab first.")
+        else:
+            with st.form("add_transaction", clear_on_submit=True):
+                left, right = st.columns(2)
+                transaction_name = left.text_input("Transaction name")
+                transaction_date = right.date_input("Date", as_of.date())
+                account_id = account_selector(left)
+                transaction_amount = right.number_input(
+                    "Amount ($)", value=0.0, step=0.01, format="%.2f",
+                    help="Enter a negative amount for an expense or a positive amount for income.",
+                )
+                transaction_status = left.selectbox("Status", ["Paid", "Pending", "Upcoming"])
+                transaction_category = right.selectbox("Category", TRANSACTION_CATEGORIES)
+                if st.form_submit_button("Add transaction", type="primary"):
+                    try:
+                        create_transaction(
+                            DATABASE, transaction_date, transaction_name, transaction_amount,
+                            transaction_status, transaction_category, account_id,
+                        )
+                    except ValueError as error:
+                        st.error(str(error))
+                    else:
+                        refresh()
     statuses = st.multiselect("Status", ["Upcoming","Pending","Paid","Skipped"], default=["Upcoming","Pending","Paid"]); search = st.text_input("Search payee or transaction")
     ledger = frame[frame.status.isin(statuses)].copy()
-    if search: ledger = ledger[ledger.name.str.contains(search, case=False, na=False)]
-    ledger = ledger.sort_values("date", ascending=False)[["date","name","amount","status","source"]]; ledger["date"] = ledger.date.dt.strftime("%Y-%m-%d"); ledger["amount"] = ledger.amount.map(money)
-    st.dataframe(ledger, hide_index=True, width="stretch", height=550)
+    if search:
+        ledger = ledger[ledger.name.str.contains(search, case=False, na=False, regex=False)]
+    ledger = ledger.sort_values("date", ascending=False)
+    rows = ledger[["date", "name", "amount", "status", "account", "source"]].copy()
+    rows["date"] = rows.date.dt.strftime("%Y-%m-%d")
+    rows["amount"] = rows.amount.map(money)
+    selection = st.dataframe(
+        rows, hide_index=True, width="stretch", height=550, key="transaction_ledger",
+        on_select="rerun", selection_mode="single-row",
+    ).selection.rows
+    has_selection = bool(selection and selection[0] < len(ledger))
+    if st.button("Open selected transaction", disabled=not has_selection):
+        selected = ledger.iloc[selection[0]]
+        show_event_modal(int(selected.id), selected.record_type)
